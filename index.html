@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>26ft / 53ft 货车装载模拟</title>
+<style>
+body { font-family: Arial, sans-serif; padding: 20px; max-width: 1200px; margin:auto; }
+input { width:80px; margin:4px; }
+button { margin:10px 5px; }
+select { margin-left:10px; }
+.item-row { margin-bottom:6px; }
+canvas { border:1px solid #333; margin-top:20px; background:#fff; }
+.flex { display:flex; gap:20px; align-items:flex-start; }
+.col { flex:1; }
+</style>
+</head>
+
+<body>
+<h2>26ft / 53ft 装载模拟</h2>
+
+<p>
+选择车型：
+<select id="truckType">
+<option value="26">26ft（312 × 96 英寸）</option>
+<option value="53">53ft（629 × 99 英寸）</option>
+</select>
+</p>
+
+<p id="weightInfo"></p>
+
+<div class="flex">
+<div class="col">
+<h4>货物列表（每行：长 / 宽 / 重量(lbs) / 数量）</h4>
+
+<div id="form-container">
+<div class="item-row">
+长: <input type="number" class="length" placeholder="48">
+宽: <input type="number" class="width" placeholder="40">
+重量(lb): <input type="number" class="weight" placeholder="500">
+数量: <input type="number" class="qty" placeholder="2">
+<button onclick="removeRow(this)">❌ 删除</button>
+</div>
+</div>
+
+<button onclick="addRow()">增加</button>
+<button onclick="simulateSingle()">计算</button>
+
+<div id="result"></div>
+</div>
+
+<div class="col">
+<canvas id="canvas2d" width="760" height="340"></canvas>
+</div>
+</div>
+
+<script>
+const TRUCKS = {
+  '26': { L:312, W:96, weightLimit:10000, scale:2.0 },
+  '53': { L:629, W:99, weightLimit:45000, scale:1.0 }
+};
+
+document.getElementById('truckType').addEventListener('change', () => {
+  updateWeightInfo();
+  clearCanvasAndResult();
+});
+
+updateWeightInfo();
+
+function updateWeightInfo(){
+  const t=document.getElementById('truckType').value;
+  const info=TRUCKS[t];
+  document.getElementById('weightInfo').innerHTML =
+    '<b>当前车型:</b> '+t+'ft — '+info.L+'×'+info.W+' 英寸，上限 '+info.weightLimit+' lbs';
+}
+
+function clearCanvasAndResult(){
+  const c=document.getElementById('canvas2d');
+  c.getContext('2d').clearRect(0,0,c.width,c.height);
+  document.getElementById('result').innerHTML='';
+}
+
+function addRow(){
+  const div=document.createElement('div');
+  div.className='item-row';
+  div.innerHTML =
+    '长: <input type="number" class="length" placeholder="48">'+
+    '宽: <input type="number" class="width" placeholder="40">'+
+    '重量(lb): <input type="number" class="weight" placeholder="500">'+
+    '数量: <input type="number" class="qty" placeholder="2">'+
+    '<button onclick="removeRow(this)">❌ 删除</button>';
+  document.getElementById('form-container').appendChild(div);
+}
+function removeRow(btn){ btn.parentElement.remove(); }
+
+function collectCargo(){
+  const L=document.querySelectorAll('.length');
+  const W=document.querySelectorAll('.width');
+  const WT=document.querySelectorAll('.weight');
+  const Q=document.querySelectorAll('.qty');
+  let cargos=[];
+  for(let i=0;i<L.length;i++){
+    let l=+L[i].value,w=+W[i].value,wt=+WT[i].value,q=+Q[i].value;
+    if(!isNaN(l)&&!isNaN(w)&&!isNaN(wt)&&!isNaN(q)){
+      for(let j=0;j<q;j++) cargos.push({l,w,wt});
+    }
+  }
+  return cargos;
+}
+
+function isStandardPallet26(cargos,truckSize){
+  if(truckSize.L!==312||truckSize.W!==96) return false;
+  if(!cargos.length) return false;
+  function norm(c){return Math.min(c.l,c.w)+'x'+Math.max(c.l,c.w);}
+  if(norm(cargos[0])!=='40x48') return false;
+  return cargos.every(c=>norm(c)==='40x48');
+}
+
+// 26ft + 48×40：现实 “左7横+右6竖” 布局
+function simulate26ftRealistic(cargos,truckSize){
+  const WEIGHT_LIMIT=truckSize.weightLimit;
+  let placements=[], remaining=[], currentWeight=0, id=1, idx=0;
+
+  let xH=0;
+  for(let h=0;h<7 && idx<cargos.length;h++){
+    let c=cargos[idx];
+    if(currentWeight+c.wt>WEIGHT_LIMIT){
+      remaining.push(...cargos.slice(idx));
+      return {placements,remaining,loadedWeight:currentWeight};
+    }
+    placements.push({x:xH,y:0,l:40,w:48,id:id++,wt:c.wt});
+    currentWeight+=c.wt;
+    xH+=40;
+    idx++;
+  }
+
+  let xV=0;
+  for(let v=0;v<6 && idx<cargos.length;v++){
+    let c=cargos[idx];
+    if(currentWeight+c.wt>WEIGHT_LIMIT){
+      remaining.push(...cargos.slice(idx));
+      return {placements,remaining,loadedWeight:currentWeight};
+    }
+    placements.push({x:xV,y:48,l:48,w:40,id:id++,wt:c.wt});
+    currentWeight+=c.wt;
+    xV+=48;
+    idx++;
+  }
+
+  if(idx<cargos.length) remaining.push(...cargos.slice(idx));
+  return {placements,remaining,loadedWeight:currentWeight};
+}
+
+// ---- 不规则货：智能网格装载（尽可能塞满）----
+function simulateSingleTruckGrid(cargos,truckSize){
+  const L = truckSize.L;
+  const W = truckSize.W;
+  const WEIGHT_LIMIT = truckSize.weightLimit;
+
+  let items = cargos.map((c,idx)=>({l:c.l,w:c.w,wt:c.wt,idx}));
+  items.sort((a,b)=> (b.l*b.w) - (a.l*a.w));
+
+  let grid = Array(L);
+  for(let i=0;i<L;i++) grid[i]=Array(W).fill(false);
+
+  let placements=[], remaining=[], currentWeight=0;
+
+  function canPlaceAt(x,y,len,wid){
+    if(x+len>L || y+wid>W) return false;
+    for(let i=x;i<x+len;i++){
+      for(let j=y;j<wid+y;j++){
+        if(grid[i][j]) return false;
+      }
+    }
+    return true;
+  }
+
+  function placeAt(x,y,len,wid,id,wt){
+    for(let i=x;i<x+len;i++){
+      for(let j=y;j<wid+y;j++){
+        grid[i][j]=true;
+      }
+    }
+    placements.push({x,y,l:len,w:wid,id,wt});
+    currentWeight+=wt;
+  }
+
+  function tryPlaceItem(item,displayId){
+    if(currentWeight + item.wt > WEIGHT_LIMIT) return false;
+
+    const orientations=[
+      {l:item.l,w:item.w},
+      {l:item.w,w:item.l}
+    ];
+
+    let best=null;
+    for(let o of orientations){
+      for(let x=0;x<=L-o.l;x++){
+        for(let y=0;y<=W-o.w;y++){
+          if(canPlaceAt(x,y,o.l,o.w)){
+            if(!best || x<best.x || (x===best.x && y<best.y)){
+              best={x,y,l:o.l,w:o.w};
+            }
+          }
+        }
+      }
+    }
+    if(best){
+      placeAt(best.x,best.y,best.l,best.w,displayId,item.wt);
+      return true;
+    }
+    return false;
+  }
+
+  for(let k=0;k<items.length;k++){
+    const it=items[k];
+    const ok = tryPlaceItem(it,k+1);
+    if(!ok){
+      remaining.push({l:it.l,w:it.w,wt:it.wt});
+    }
+  }
+
+  return {placements,remaining,loadedWeight:currentWeight};
+}
+
+function simulateSingle(){
+  const allCargo=collectCargo();
+  if(!allCargo.length){ alert('请输入货物'); return; }
+
+  const truckType=document.getElementById('truckType').value;
+  const truckSize=TRUCKS[truckType];
+
+  let res;
+  const standard26 = isStandardPallet26(allCargo,truckSize);
+
+  if(standard26){
+    res = simulate26ftRealistic(allCargo,truckSize);
+  }else{
+    res = simulateSingleTruckGrid(allCargo,truckSize);
+  }
+
+  draw(truckSize,res.placements);
+
+  let totalWeight=allCargo.reduce((s,c)=>s+c.wt,0);
+  let fit = res.remaining.length===0;
+
+  let html =
+    '<h3>计算完成</h3>'+
+    '<p><b>总货物数：</b>'+allCargo.length+'</p>'+
+    '<p><b>总重量：</b>'+totalWeight+' lbs（上限 '+truckSize.weightLimit+' lbs）</p>'+
+    '<p><b>已装重量：</b>'+res.loadedWeight+' lbs</p>';
+
+  html += fit
+    ? '<p style="color:green"><b>结论：</b> ✅ 一车可以全部装下</p>'
+    : '<p style="color:red"><b>结论：</b> ❌ 一车装不下，还有 '+res.remaining.length+' 件剩余</p>';
+
+  if(standard26){
+    html += '<p style="color:green"><b>说明：</b>当前为 26ft + 48×40 托盘，采用现实布局：左侧 7 横放（40×48）+ 右侧 6 竖放（48×40），最大 13 板。</p>';
+  }else{
+    html += '<p><b>说明：</b>当前为不规则/混合尺寸，系统自动进行“最大件优先 + 自动旋转 + 网格填充”，尽可能让所有货物装入。</p>';
+  }
+
+  document.getElementById('result').innerHTML = html;
+}
+
+function draw(truckSize,placements){
+  const c=document.getElementById('canvas2d');
+  const ctx=c.getContext('2d');
+  const scale=truckSize.scale;
+  ctx.clearRect(0,0,c.width,c.height);
+  ctx.strokeStyle='#333';
+  ctx.strokeRect(0,0,truckSize.L*scale,truckSize.W*scale);
+
+  placements.forEach(p=>{
+    ctx.fillStyle='#7af';
+    ctx.fillRect(p.x*scale,p.y*scale,p.l*scale,p.w*scale);
+    ctx.strokeRect(p.x*scale,p.y*scale,p.l*scale,p.w*scale);
+    ctx.fillStyle='#000';
+    ctx.font='10px Arial';
+    ctx.fillText('#'+p.id,p.x*scale+5,p.y*scale+12);
+  });
+}
+</script>
+
+</body>
+</html>
